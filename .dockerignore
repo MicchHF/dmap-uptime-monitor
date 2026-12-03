@@ -1,5 +1,6 @@
 *
 !Dockerfile
 !monitor.py
+!recurring_check.py
 !dashboard.html
 !requirements.txt
