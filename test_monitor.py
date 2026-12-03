@@ -1,7 +1,10 @@
 import json
 import unittest
 from contextlib import nullcontext
+from email.message import Message
+from io import BytesIO
 from unittest.mock import Mock, patch
+from urllib.error import HTTPError, URLError
 from wsgiref.util import setup_testing_defaults
 
 import monitor
@@ -20,19 +23,29 @@ class MonitorTests(unittest.TestCase):
         self.errors = Mock(return_value={"/map/": "тайм-аут"})
 
     def check_at(self, when):
+        def measurements():
+            errors = self.errors()
+            return {
+                path: {"http_status": None if path in errors else 200, "elapsed_ms": 125,
+                       "error": errors.get(path)}
+                for path in monitor.CHECK_TARGETS
+            }
+
         with patch.object(monitor.time, "time", return_value=when):
-            return monitor.run_check(self.redis, self.notify, self.chat_ids, self.errors)
+            return monitor.run_check(self.redis, self.notify, self.chat_ids, measurements)
 
     def test_one_alert_per_incident_and_one_recovery(self):
         self.check_at(120)
         self.notify.assert_not_called()
         self.check_at(240)
-        self.assertIn("/map/ — тайм-аут", self.notify.call_args.args[1])
+        self.assertIn("Карта — тайм-аут · 125 мс", self.notify.call_args.args[1])
+        self.assertIn("3 из 4", self.notify.call_args.args[1])
         self.check_at(360)
         self.assertEqual(self.notify.call_count, 2)
         self.errors.return_value = {}
         self.check_at(480)
         self.assertIn("снова отвечают", self.notify.call_args.args[1])
+        self.assertIn("Первая ошибка", self.notify.call_args.args[1])
         self.check_at(600)
         self.assertEqual(self.notify.call_count, 4)
 
@@ -82,16 +95,20 @@ class MonitorTests(unittest.TestCase):
 
         state = json.loads(self.data[monitor.STATE_KEY])
         self.assertEqual(state["report_days"]["1970-01-01"], {"total": 4, "failed": 3})
-        self.assertEqual(state["incidents"], [
-            {"started_at": 120, "recovered_at": 240, "targets": ["/map/"]},
-            {"started_at": 360, "recovered_at": None, "targets": ["/map/", "/map/cabinet/"]},
+        self.assertEqual([(i["started_at"], i["recovered_at"], i["targets"]) for i in state["incidents"]], [
+            (120, 240, ["/map/"]),
+            (360, None, ["/map/", "/map/cabinet/"]),
         ])
+        self.assertEqual([e["errors"] for e in state["incidents"][-1]["changes"]],
+                         [{"/map/": "тайм-аут"}, {"/map/cabinet/": "HTTP 503"}])
         with patch.object(monitor.time, "time", return_value=480):
             page = monitor.render_report(state)
         self.assertIn('href="/report" aria-current="page"', page)
         self.assertIn("25,0%", page)
         self.assertIn("Восстановлено", page)
         self.assertIn("Продолжается", page)
+        self.assertIn("Админка — HTTP 503", page)
+        self.assertIn("Ход сбоя", page)
 
     def test_report_expires_completed_incidents_but_keeps_an_ongoing_one(self):
         self.check_at(120)
@@ -104,9 +121,127 @@ class MonitorTests(unittest.TestCase):
         self.check_at(now)
         state = json.loads(self.data[monitor.STATE_KEY])
         self.assertEqual(len(state["report_days"]), 1)
-        self.assertEqual(state["incidents"], [
-            {"started_at": 360, "recovered_at": None, "targets": ["/map/"]},
-        ])
+        self.assertEqual(len(state["incidents"]), 1)
+        active = state["incidents"][0]
+        self.assertEqual((active["started_at"], active["recovered_at"], active["targets"]), (360, None, ["/map/"]))
+        self.assertEqual(active["changes"], [{"at": 360, "last_at": now, "checks": 2, "errors": {"/map/": "тайм-аут"}}])
+
+    def test_latest_results_change_from_single_failure_to_confirmed_then_stale(self):
+        self.errors.return_value = {"/map/account/": "тайм-аут"}
+        self.check_at(120)
+        with patch.object(monitor.time, "time", return_value=120):
+            page = monitor.render_dashboard(json.loads(self.data[monitor.STATE_KEY]))
+        self.assertIn("Одна проверка со сбоем", page)
+        self.assertIn("HTTP 200 · 125 мс", page)
+        self.assertIn("тайм-аут · 125 мс", page)
+        self.check_at(240)
+        state = json.loads(self.data[monitor.STATE_KEY])
+        self.assertEqual(state["incidents"][0]["targets"], [])
+        self.assertEqual(state["incidents"][0]["extra_targets"], ["/map/account/"])
+        with patch.object(monitor.time, "time", return_value=241):
+            self.assertIn("Сбой повторился", monitor.render_dashboard(state))
+            self.assertIn("Личный кабинет", monitor.render_report(state))
+        with patch.object(monitor.time, "time", return_value=600):
+            self.assertIn("Результат проверки устарел", monitor.render_dashboard(state))
+            self.assertNotIn(">В норме<", monitor.render_dashboard(state))
+            self.assertNotIn(">Продолжается<", monitor.render_report(state))
+
+    def test_upgrade_preserves_legacy_history_and_only_shows_measured_pages(self):
+        legacy = {"checked_at": 120, "errors": {"/map/cabinet/": "ошибка TLS"}, "failures": 2,
+                  "alerted_chats": list(self.chat_ids),
+                  "incidents": [{"started_at": 100, "recovered_at": None, "targets": ["/map/cabinet/"]}],
+                  "report_days": {"1970-01-01": {"total": 12, "failed": 2}}}
+        self.data[monitor.STATE_KEY] = json.dumps(legacy)
+        with patch.object(monitor.time, "time", return_value=120):
+            page = monitor.render_dashboard(legacy)
+            self.assertIn("Нет свежих данных", page.split("<strong>Личный кабинет</strong>")[1].split("</li>")[0])
+            self.assertIn("ошибка TLS", page)
+            self.assertIn("Для этой записи сохранены только", monitor.render_report(legacy))
+        self.errors.return_value = {"/map/account/": "тайм-аут"}
+        self.check_at(240)
+        self.notify.assert_not_called()
+        state = json.loads(self.data[monitor.STATE_KEY])
+        self.assertEqual(state["report_days"]["1970-01-01"], {"total": 13, "failed": 3})
+        with patch.object(monitor.time, "time", return_value=241):
+            report = monitor.render_report(state)
+            self.assertIn("Подробности первых проверок", report)
+            self.assertIn("Админка — ошибка TLS", report)
+            self.assertIn("Личный кабинет — тайм-аут", report)
+        self.errors.return_value = {}
+        self.check_at(360)
+        self.assertEqual(self.notify.call_count, 2)
+
+    def test_alternating_failures_bound_history_and_keep_first_and_last(self):
+        count = monitor.MAX_CHANGES_PER_INCIDENT + 4
+        for index in range(count):
+            path = "/map/account/" if index % 2 else "/map/health"
+            self.errors.return_value = {path: "тайм-аут"}
+            self.check_at((index + 1) * 120)
+        incident = json.loads(self.data[monitor.STATE_KEY])["incidents"][0]
+        self.assertEqual(len(incident["changes"]), monitor.MAX_CHANGES_PER_INCIDENT)
+        self.assertEqual((incident["changes"][0]["at"], incident["changes"][-1]["at"]), (120, count * 120))
+        self.assertEqual(incident["omitted_changes"], 4)
+        self.assertEqual(self.notify.call_count, 2)
+
+    def test_probe_reports_status_elapsed_and_validated_content(self):
+        def read_probe(path, content_type, body):
+            response = BytesIO(body)
+            response.status = 200
+            response.headers = Message()
+            response.headers["Content-Type"] = content_type
+            with patch.object(monitor, "build_opener") as opener, patch.object(
+                monitor.time, "monotonic", side_effect=[2.0, 2.125]
+            ):
+                opener.return_value.open.return_value = response
+                return monitor.probe(path)
+
+        valid = read_probe("/map/account/", "text/html", b"<!doctype html><title>Account</title>")
+        self.assertEqual(valid, {"http_status": 200, "error": None, "elapsed_ms": 125})
+        self.assertTrue(read_probe("/map/account/", "text/plain", b"OK")["error"])
+        self.assertTrue(read_probe("/map/health", "application/json", b"{}")["error"])
+        self.assertTrue(read_probe("/map/health", "application/json", b"invalid")["error"])
+        self.assertIsNone(read_probe("/map/health", "application/json",
+                                     json.dumps({"ok": True, "release": "b" * 40}).encode())["error"])
+
+    def test_probe_reports_network_errors_without_inventing_an_http_code(self):
+        cases = [
+            (URLError(TimeoutError()), None, "тайм-аут"),
+            (URLError(monitor.socket.gaierror()), None, "ошибка DNS"),
+            (URLError(monitor.ssl.SSLError()), None, "ошибка TLS"),
+            (HTTPError(monitor.ORIGIN, 503, "", {}, BytesIO()), 503, "HTTP 503"),
+        ]
+        for error, status, expected in cases:
+            with self.subTest(error=expected), patch.object(monitor, "build_opener") as opener:
+                opener.return_value.open.side_effect = error
+                sample = monitor.probe("/map/")
+                self.assertEqual((sample["http_status"], sample["error"]), (status, expected))
+        self.assertEqual(monitor.measurement_text({"http_status": 503, "error": "HTTP 503", "elapsed_ms": 5020}),
+                         "HTTP 503 · 5,0 с")
+
+    def test_timeout_after_headers_retains_the_received_http_status(self):
+        response = Mock(status=200)
+        response.headers.get_content_type.return_value = "text/html"
+        response.read.side_effect = TimeoutError()
+        with patch.object(monitor, "build_opener") as opener:
+            opener.return_value.open.return_value = nullcontext(response)
+            sample = monitor.probe("/map/")
+        self.assertEqual((sample["http_status"], sample["error"]), (200, "тайм-аут"))
+        self.assertIn("HTTP 200 · тайм-аут", monitor.measurement_text(sample))
+
+    def test_public_views_distinguish_unreadable_state_from_an_empty_history(self):
+        config = {"CHECK_TOKEN": "x" * 32, "TELEGRAM_BOT_TOKEN": "1:dummy",
+                  "TELEGRAM_CHAT_IDS": "123", "REDIS_URL": "redis://localhost:6379"}
+        self.redis.get.side_effect = monitor.RedisError("internal detail")
+        with patch.dict(monitor.os.environ, config), patch.object(monitor.Redis, "from_url", return_value=self.redis):
+            app = monitor.create_app()
+        for path in ("/", "/report"):
+            start = Mock()
+            page = b"".join(app({"PATH_INFO": path, "REQUEST_METHOD": "GET"}, start)).decode()
+            self.assertEqual(start.call_args.args[0], "503 Service Unavailable")
+            self.assertIn("Результаты временно недоступны", page)
+            self.assertNotIn("Последняя проверка", page)
+            self.assertNotIn("История пока пуста", page)
+            self.assertNotIn("internal detail", page)
 
 
     def test_endpoints_require_auth_and_overlapping_check_is_skipped(self):

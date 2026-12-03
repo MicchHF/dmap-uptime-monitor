@@ -9,6 +9,7 @@ import ssl
 import time
 from concurrent.futures import ThreadPoolExecutor
 from datetime import date, datetime, timedelta, timezone
+from html import escape
 from http.client import HTTPException
 from pathlib import Path
 from secrets import compare_digest
@@ -23,7 +24,13 @@ from redis.exceptions import LockError, LockNotOwnedError, RedisError
 from redis.retry import Retry
 
 ORIGIN = "https://map.dalazareva.ru"
-CHECK_TARGETS = {"/map/": "Карта", "/map/cabinet/": "Кабинет", "/map/health": "API"}
+CHECK_TARGETS = {
+    "/map/": "Карта",
+    "/map/account/": "Личный кабинет",
+    "/map/cabinet/": "Админка",
+    "/map/health": "API",
+}
+LEGACY_TARGETS = ("/map/", "/map/cabinet/", "/map/health")
 STATE_KEY = "dmap:uptime:v1:state"
 LOCK_KEY = "dmap:uptime:v1:lock"
 FAILURES_BEFORE_ALERT = 2
@@ -31,6 +38,7 @@ MIN_CHECK_INTERVAL = 60
 SCHEDULE_INTERVAL = 120
 REPORT_DAYS = 30
 MAX_INCIDENTS = 100
+MAX_CHANGES_PER_INCIDENT = 16
 STALE_AFTER = 2 * SCHEDULE_INTERVAL + MIN_CHECK_INTERVAL
 HTTP_TIMEOUT = 5
 LOG = logging.getLogger("gunicorn.error")
@@ -43,48 +51,71 @@ class NoRedirect(HTTPRedirectHandler):
         return None
 
 
+def response_error(path, response):
+    if response.status != 200:
+        return f"HTTP {response.status}"
+    content_type = response.headers.get_content_type()
+    if path == "/map/health":
+        if content_type != "application/json":
+            return "неожиданный формат ответа API"
+        data = json.loads(response.read(4096))
+        if (
+            not isinstance(data, dict)
+            or data.get("ok") is not True
+            or not re.fullmatch(r"[0-9a-f]{40}", str(data.get("release", "")))
+        ):
+            return "API не подтвердил работоспособность"
+    elif content_type != "text/html" or not response.read(1024).lstrip().lower().startswith(
+        (b"<!doctype html", b"<html")
+    ):
+        return "получен ответ другого формата"
+    return None
+
+
 def probe(path):
     req = Request(ORIGIN + path, headers={"User-Agent": "D-Map-Uptime/1.0"})
+    started = time.monotonic()
+    http_status = None
     try:
         with build_opener(NoRedirect()).open(req, timeout=HTTP_TIMEOUT) as response:
-            if response.status != 200:
-                return f"HTTP {response.status}"
-            content_type = response.headers.get_content_type()
-            if path == "/map/health":
-                if content_type != "application/json":
-                    return "вместо health получен другой ответ"
-                data = json.loads(response.read(4096))
-                if (
-                    not isinstance(data, dict)
-                    or data.get("ok") is not True
-                    or not re.fullmatch(r"[0-9a-f]{40}", str(data.get("release", "")))
-                ):
-                    return "health не подтвердил работоспособность"
-            elif content_type != "text/html" or not response.read(1024).lstrip().lower().startswith(
-                (b"<!doctype html", b"<html")
-            ):
-                return "вместо страницы получен другой ответ"
+            http_status = response.status
+            failure = response_error(path, response)
     except HTTPError as error:
+        http_status = error.code
+        failure = f"HTTP {http_status}"
         error.close()
-        return f"HTTP {error.code}"
     except (URLError, OSError, HTTPException) as error:
         reason = error.reason if isinstance(error, URLError) else error
         if isinstance(reason, socket.gaierror):
-            return "ошибка DNS"
-        if isinstance(reason, ssl.SSLError):
-            return "ошибка TLS"
-        if isinstance(reason, TimeoutError):
-            return "тайм-аут"
-        return "ошибка соединения"
+            failure = "ошибка DNS"
+        elif isinstance(reason, ssl.SSLError):
+            failure = "ошибка TLS"
+        elif isinstance(reason, TimeoutError):
+            failure = "тайм-аут"
+        else:
+            failure = "ошибка соединения"
     except (UnicodeError, ValueError):
-        return "некорректный ответ health"
-    return None
+        failure = "некорректный ответ API"
+    return {"http_status": http_status, "elapsed_ms": round((time.monotonic() - started) * 1000), "error": failure}
 
 
 def check_targets():
     with ThreadPoolExecutor(max_workers=len(CHECK_TARGETS)) as executor:
-        results = executor.map(probe, CHECK_TARGETS)
-        return {path: error for path, error in zip(CHECK_TARGETS, results) if error}
+        return dict(zip(CHECK_TARGETS, executor.map(probe, CHECK_TARGETS)))
+
+
+def measurement_text(sample):
+    parts = []
+    code = sample["http_status"]
+    error = sample["error"]
+    if code is not None and error != f"HTTP {code}":
+        parts.append(f"HTTP {code}")
+    if error:
+        parts.append(error)
+    elapsed = sample["elapsed_ms"]
+    duration = f"{elapsed / 1000:.1f} с".replace(".", ",") if elapsed >= 1000 else f"{elapsed} мс"
+    parts.append(duration)
+    return " · ".join(parts)
 
 
 class TelegramError(RuntimeError):
@@ -144,32 +175,50 @@ def record_check(state, now, errors):
     counts["failed"] += bool(errors)
 
     active = incidents[-1] if incidents and incidents[-1]["recovered_at"] is None else None
+    if active is not None and "changes" not in active and state.get("errors"):
+        # A v1 incident still has the last actual failure in the current snapshot.
+        previous = state.get("checked_at", 0)
+        if active["started_at"] <= previous < now:
+            active["changes"] = [{"at": previous, "last_at": previous, "checks": 1, "errors": state["errors"]}]
     if errors:
         if active is None:
             active = {"started_at": now, "recovered_at": None, "targets": []}
             incidents.append(active)
-        affected = set(active["targets"]) | errors.keys()
-        active["targets"] = [path for path in CHECK_TARGETS if path in affected]
+        # Older deployments index this list with the original three paths.
+        affected = set(active["targets"]) | set(active.get("extra_targets", ())) | errors.keys()
+        active["targets"] = [path for path in LEGACY_TARGETS if path in affected]
+        active["extra_targets"] = [path for path in CHECK_TARGETS if path not in LEGACY_TARGETS and path in affected]
+        changes = active.setdefault("changes", [])
+        if not changes or changes[-1]["errors"] != errors:
+            changes.append({"at": now, "last_at": now, "checks": 1, "errors": errors})
+            if len(changes) > MAX_CHANGES_PER_INCIDENT:
+                # Preserve the first observation and the most recent changes.
+                del changes[1]
+                active["omitted_changes"] = active.get("omitted_changes", 0) + 1
+        else:
+            changes[-1]["last_at"] = now
+            changes[-1]["checks"] += 1
     elif active is not None:
         active["recovered_at"] = now
 
     state.update(report_days=days, incidents=incidents[-MAX_INCIDENTS:])
 
 
-def run_check(redis, notify, chat_ids, get_errors=check_targets):
+def run_check(redis, notify, chat_ids, get_samples=check_targets):
     with redis.lock(LOCK_KEY, timeout=90, blocking=False):
         state = json.loads(redis.get(STATE_KEY) or "{}")
         now = int(time.time())
         if now - state.get("checked_at", 0) < MIN_CHECK_INTERVAL:
             return {"status": "recently_checked"}
 
-        errors = get_errors()
+        samples = get_samples()
+        errors = {path: sample["error"] for path, sample in samples.items() if sample["error"]}
         failures = min(state.get("failures", 0) + 1, FAILURES_BEFORE_ALERT) if errors else 0
         previously_alerted = state.get("alerted_chats", chat_ids[:1] if state.get("alerted") else ())
         alerted = set(previously_alerted).intersection(chat_ids)
 
         record_check(state, now, errors)
-        state.update(checked_at=now, failures=failures, errors=errors)
+        state.update(checked_at=now, failures=failures, errors=errors, samples=samples, samples_at=now)
 
         def save_state():
             state["alerted_chats"] = sorted(alerted)
@@ -184,21 +233,32 @@ def run_check(redis, notify, chat_ids, get_errors=check_targets):
             save_state()
 
         save_state()
+        status = "degraded" if errors else "healthy"
+        LOG.info("Scheduled D-Map check: %s | %s", status, " | ".join(
+            f"{path} {measurement_text(sample)}" for path, sample in samples.items()
+        ))
         if failures == FAILURES_BEFORE_ALERT:
-            details = "\n".join(f"• {path} — {error}" for path, error in errors.items())
+            details = "\n".join(f"• {CHECK_TARGETS[path]} — {measurement_text(samples[path])}" for path in errors)
             pending = [chat_id for chat_id in chat_ids if chat_id not in alerted]
             send_alert(
-                pending, notify, f"🔴 D-Map · проверка из Render не прошла дважды подряд\n{details}",
+                pending, notify, f"🔴 D-Map · две проверки подряд со сбоем\n"
+                f"{format_timestamp(now)} · из Render\n{details}\n"
+                f"Успешно в этой проверке · {len(samples) - len(errors)} из {len(samples)}",
                 mark_alerted,
             )
         elif not errors:
             pending = [chat_id for chat_id in chat_ids if chat_id in alerted]
-            send_alert(
-                pending, notify, "🟢 D-Map · карта, кабинет и health снова отвечают из Render",
-                mark_recovered,
-            )
+            if pending:
+                message = "🟢 D-Map · все сервисы снова отвечают из Render"
+                last = state["incidents"][-1] if state["incidents"] else None
+                if last and last["recovered_at"] is not None:
+                    message += (f'\nПервая ошибка · {format_timestamp(last["started_at"])}'
+                                f'\nВосстановлено · {format_timestamp(last["recovered_at"])}')
+                else:
+                    message += f"\n{format_timestamp(now)}"
+                send_alert(pending, notify, message, mark_recovered)
 
-        return {"status": "degraded" if errors else "healthy", "errors": errors}
+        return {"status": status, "errors": errors}
 
 
 def render_page(path, content):
@@ -213,40 +273,110 @@ def format_timestamp(timestamp):
     return datetime.fromtimestamp(timestamp, MOSCOW).strftime("%d.%m.%Y, %H:%M МСК")
 
 
+def format_check_range(first, last):
+    if first == last:
+        return format_timestamp(first)
+    start = datetime.fromtimestamp(first, MOSCOW)
+    end = datetime.fromtimestamp(last, MOSCOW)
+    if start.date() == end.date():
+        return f"{start:%d.%m.%Y, %H:%M}–{end:%H:%M} МСК"
+    return f"{format_timestamp(first)} — {format_timestamp(last)}"
+
+
 def render_dashboard(state):
     errors = state.get("errors")
     checked_at = state.get("checked_at", 0)
-    checked_at_text = "ещё не было"
-    if checked_at:
-        checked_at_text = format_timestamp(checked_at)
-
     has_result = isinstance(errors, dict) and checked_at > 0
+    if not has_result:
+        errors = {}
+    checked_at_text = format_timestamp(checked_at) if has_result else "ещё не было"
+    samples = state.get("samples", {}) if state.get("samples_at") == checked_at else {}
+    note = ""
     if not has_result:
         status, summary = "unknown", "Ожидаем результат проверки"
     elif time.time() - checked_at > STALE_AFTER:
         status, summary = "unknown", "Результат проверки устарел"
+        note = "Более пяти минут нет новых измерений."
     elif errors:
-        status, summary = "degraded", "Обнаружены проблемы"
+        if state.get("failures", 1) >= FAILURES_BEFORE_ALERT:
+            status, summary = "degraded", "Сбой повторился"
+            note = (f"Успешно в последнем опросе · {len(samples) - len(errors)} из {len(samples)}"
+                    if samples else "Два опроса подряд выявили ошибки.")
+        else:
+            status, summary = "warning", "Одна проверка со сбоем"
+            note = "Бот отправит уведомление, если следующая проверка тоже выявит сбой."
     else:
-        status, summary = "healthy", "Все сервисы доступны"
+        status, summary = "healthy", "Проверка прошла"
 
     targets = []
     for path, name in CHECK_TARGETS.items():
-        if status == "unknown":
-            target_status, label = "unknown", "Нет данных"
+        sample = samples.get(path)
+        detail = measurement_text(sample) if sample is not None else errors.get(path, "")
+        if status == "unknown" or (sample is None and path not in LEGACY_TARGETS and path not in errors):
+            target_status, label = "unknown", "Нет свежих данных"
         elif path in errors:
             target_status, label = "degraded", "Сбой"
         else:
             target_status, label = "healthy", "В норме"
-        targets.append(f'<li><span>{name}</span><span class="badge" data-state="{target_status}">{label}</span></li>')
+        if status == "unknown" and detail:
+            detail = "Последний результат · " + detail
+        targets.append(f"""
+        <li class="target">
+          <div><strong>{name}</strong><code>{path}</code></div>
+          <span class="badge" data-state="{target_status}">{label}</span>
+          <p class="measurement">{escape(detail)}</p>
+        </li>""")
 
     return render_page("/", f"""
+    <p id="refresh-error" role="status" hidden>Не удалось обновить страницу. Ниже — последнее измерение.</p>
+    <div id="status-result" data-interval="{SCHEDULE_INTERVAL * 1000}">
     <section class="panel summary" data-state="{status}" aria-labelledby="summary">
       <h2 id="summary">{summary}</h2>
       <p class="muted">Последняя проверка · {checked_at_text}</p>
+      {f'<p class="summary-note">{note}</p>' if note else ''}
     </section>
     <ul class="panel" aria-label="Сервисы D-Map">{''.join(targets)}</ul>
+    <p class="scope muted">Проверяем страницы входа и ответ API. Тайм-аут сети · {HTTP_TIMEOUT} с.</p>
+    </div>
     """)
+
+
+def render_incident(incident, last_check):
+    start = incident["started_at"]
+    recovered = incident["recovered_at"]
+    affected = set(incident["targets"]) | set(incident.get("extra_targets", ()))
+    names = ", ".join(name for path, name in CHECK_TARGETS.items() if path in affected)
+    if recovered is not None:
+        status, label = "healthy", "Восстановлено"
+        end = f'<p class="muted">Восстановлено · {format_timestamp(recovered)}</p>'
+    elif time.time() - last_check > STALE_AFTER:
+        status, label, end = "unknown", "Нет свежих данных", ""
+    else:
+        status, label, end = "degraded", "Продолжается", ""
+    minutes = (max(start, recovered if recovered is not None else last_check) - start) // 60
+    span = f'<p class="muted">Интервал по наблюдениям · {minutes} мин</p>' if minutes else ""
+
+    changes = incident.get("changes", [])
+    entries = []
+    for index, change in enumerate(changes):
+        if index == 1 and incident.get("omitted_changes"):
+            entries.append(f'<li class="muted">Пропущено промежуточных изменений · {incident["omitted_changes"]}</li>')
+        details = [f'{CHECK_TARGETS[path]} — {escape(reason)}' for path, reason in change["errors"].items()
+                   if path in CHECK_TARGETS]
+        when = format_check_range(change["at"], change["last_at"])
+        entries.append(f'<li><time>{when}</time><p>{"<br>".join(details)}</p>'
+                       f'<small class="muted">Проверок · {change["checks"]}</small></li>')
+    if entries:
+        partial = '<p class="muted">Подробности первых проверок этого сбоя не сохранились.</p>' if changes[0]["at"] > start else ""
+        timeline = (f'<details><summary>Ход сбоя</summary>{partial}'
+                    f'<ol class="timeline">{"".join(entries)}</ol></details>')
+    else:
+        timeline = '<p class="legacy-note muted">Для этой записи сохранены только страницы и время сбоя.</p>'
+    return f"""
+    <li class="incident">
+      <div class="incident-heading"><strong>{names}</strong><span class="badge" data-state="{status}">{label}</span></div>
+      <p class="muted">Обнаружено · {format_timestamp(start)}</p>{end}{span}{timeline}
+    </li>"""
 
 
 def render_report(state):
@@ -264,23 +394,7 @@ def render_report(state):
         if daily_rows else '<p class="muted report-empty">История пока пуста.</p>'
     )
 
-    incident_rows = []
-    for incident in reversed(incidents):
-        started = format_timestamp(incident["started_at"])
-        recovered_at = incident["recovered_at"]
-        targets = ", ".join(CHECK_TARGETS[path] for path in incident["targets"])
-        status, label = ("healthy", "Восстановлено") if recovered_at is not None else ("degraded", "Продолжается")
-        end = f'<p class="muted">Восстановлено · {format_timestamp(recovered_at)}</p>' if recovered_at is not None else ""
-        incident_rows.append(f"""
-        <li>
-          <div>
-            <p><strong>{targets}</strong></p>
-            <p class="muted">Обнаружено · {started}</p>
-            {end}
-          </div>
-          <span class="badge" data-state="{status}">{label}</span>
-        </li>
-        """)
+    incident_rows = [render_incident(incident, state.get("checked_at", 0)) for incident in reversed(incidents)]
     incident_list = (
         '<ul aria-label="История сбоев">' + "".join(incident_rows) + "</ul>"
         if incident_rows else '<p class="muted report-empty">За период сбои не зафиксированы.</p>'
@@ -297,7 +411,7 @@ def render_report(state):
     </section>
     <section class="panel report-section" aria-labelledby="incidents">
       <h2 id="incidents">Сбои</h2>
-      <p class="muted section-note">Время по результатам проверок. До {MAX_INCIDENTS} последних сбоев.</p>
+      <p class="muted section-note">Запись объединяет проверки со сбоем до первого полностью успешного опроса.</p>
       {incident_list}
     </section>
     <section class="panel report-section" aria-labelledby="daily">
@@ -312,7 +426,8 @@ def run_schedule(check):
         started_at = time.monotonic()
         try:
             result = check()
-            LOG.info("Scheduled D-Map check: %s", result["status"])
+            if result["status"] == "recently_checked":
+                LOG.info("Scheduled D-Map check: recently_checked")
         except TelegramError as error:
             LOG.warning("Scheduled D-Map check could not deliver a Telegram alert: %s", error)
         except Exception as error:
@@ -364,9 +479,14 @@ def create_app(*, schedule=False):
             render = render_report if path == "/report" else render_dashboard
             try:
                 state = json.loads(redis.get(STATE_KEY) or "{}")
+                if not isinstance(state, dict):
+                    raise ValueError("Invalid monitor state")
             except (RedisError, ValueError):
-                return respond("503 Service Unavailable", render({}), "text/html")
-            return respond("200 OK", render(state if isinstance(state, dict) else {}), "text/html")
+                content = ('<section class="panel summary" data-state="unknown">'
+                           '<h2>Результаты временно недоступны</h2>'
+                           '<p>Монитор не смог прочитать сохранённые проверки. Попробуйте обновить страницу.</p></section>')
+                return respond("503 Service Unavailable", render_page(path, content), "text/html")
+            return respond("200 OK", render(state), "text/html")
         if path == "/healthz" and method == "GET":
             return respond("200 OK", {"ok": True})
         if path not in ("/check", "/test-alert") or method != "POST":

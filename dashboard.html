@@ -3,7 +3,8 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta name="theme-color" content="#f4f7f7">
+  <meta name="theme-color" content="#f4f7f7" media="(prefers-color-scheme: light)">
+  <meta name="theme-color" content="#142124" media="(prefers-color-scheme: dark)">
   <title>Статус D-Map</title>
   <style>
     :root {
@@ -29,10 +30,12 @@
       border-left: .3rem solid var(--tone);
     }
     [data-state="healthy"] { --tone: #08694c; --tint: #e7f5ee; }
+    [data-state="warning"] { --tone: #79500a; --tint: #fcf3dc; }
     [data-state="degraded"] { --tone: #a33a18; --tint: #fff0e6; }
     [data-state="unknown"] { --tone: #4d6167; --tint: #edf2f3; }
     .summary h2 { font-size: 1.25rem; color: var(--tone); }
     .summary p { margin-top: .25rem; }
+    .summary .summary-note { margin-top: .5rem; font-size: .9rem; }
     ul { list-style: none; padding: 0; margin: 1rem 0; }
     li {
       display: flex;
@@ -50,7 +53,14 @@
       background: var(--tint);
       font-size: .875rem;
       font-weight: 600;
+      white-space: nowrap;
     }
+    .target { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: .25rem .75rem; }
+    .target code { display: block; color: #4b6266; font-size: .8rem; }
+    .target .badge { justify-self: end; }
+    .measurement { grid-column: 1 / -1; font-variant-numeric: tabular-nums; font-size: .875rem; }
+    .measurement:empty { display: none; }
+    .scope, #refresh-error { margin: -.25rem 0 1rem; font-size: .875rem; }
     footer {
       display: flex;
       align-items: center;
@@ -80,6 +90,15 @@
     .section-note, .report-empty { padding: 0 1.25rem .85rem; font-size: .875rem; }
     .report-section ul { margin: 0; }
     .report-section li { padding: .75rem 1.25rem; font-size: .875rem; }
+    .report-section .incident { display: block; }
+    .incident-heading { display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between; gap: .4rem; margin-bottom: .35rem; }
+    .incident details { margin-top: .4rem; }
+    .incident summary { width: fit-content; color: #18545a; padding: .4rem 0; cursor: pointer; font-weight: 600; }
+    .incident summary:focus-visible { outline: 2px solid currentColor; outline-offset: 2px; }
+    .legacy-note { margin-top: .4rem; font-size: .8rem; }
+    .timeline { margin: .25rem 0 0; padding: 0 0 0 .75rem; border-inline-start: 2px solid #cfdddd; }
+    .timeline li { display: block; padding: .4rem 0; }
+    .timeline time { font-size: .8rem; color: #4b6266; font-variant-numeric: tabular-nums; }
     .metrics {
       display: grid;
       grid-template-columns: repeat(3, minmax(0, 1fr));
@@ -98,10 +117,53 @@
       main { margin: 1.5rem auto; }
       .summary, li, th, td { padding-left: 1rem; padding-right: 1rem; }
     }
+    @media (prefers-color-scheme: dark) {
+      :root { color-scheme: dark; color: #e6f0f0; background: #142124; }
+      .panel, a { background: #1c2c2f; border-color: #3a5054; }
+      .panel.summary { border-inline-start-color: var(--tone); }
+      li + li, tbody tr, .timeline { border-color: #3a5054; }
+      .muted, .target code, .metrics dt, thead, .timeline time { color: #adbec1; }
+      a, .incident summary { color: #9bd6d6; }
+      a:hover { background: #273f42; }
+      nav a[aria-current="page"] { color: #142124; background: #a4d5d4; border-color: #a4d5d4; }
+      a:focus-visible { outline-color: #a4d5d4; }
+      [data-state="healthy"] { --tone: #90debb; --tint: #213e34; }
+      [data-state="warning"] { --tone: #eac779; --tint: #40371e; }
+      [data-state="degraded"] { --tone: #ffb59a; --tint: #482e26; }
+      [data-state="unknown"] { --tone: #c1cfd1; --tint: #304145; }
+    }
   </style>
   <script defer src="https://telegram.org/js/telegram-web-app.js"></script>
   <script>
-    document.addEventListener("DOMContentLoaded", () => window.Telegram?.WebApp?.ready());
+    document.addEventListener("DOMContentLoaded", () => {
+      window.Telegram?.WebApp?.ready();
+      const result = document.getElementById("status-result");
+      if (!result) return;
+      const errorNote = document.getElementById("refresh-error");
+      let pending = false;
+      async function refresh() {
+        if (document.hidden || pending) return;
+        pending = true;
+        const controller = new AbortController();
+        const timeout = setTimeout(() => controller.abort(), 10000);
+        try {
+          const response = await fetch("/", {cache: "no-store", signal: controller.signal});
+          if (!response.ok) throw new Error();
+          const page = new DOMParser().parseFromString(await response.text(), "text/html");
+          const next = page.getElementById("status-result");
+          if (!next) throw new Error();
+          result.replaceChildren(...next.children);
+          errorNote.hidden = true;
+        } catch {
+          errorNote.hidden = false;
+        } finally {
+          clearTimeout(timeout);
+          pending = false;
+        }
+      }
+      setInterval(refresh, Number(result.dataset.interval));
+      document.addEventListener("visibilitychange", refresh);
+    });
   </script>
 </head>
 <body>
