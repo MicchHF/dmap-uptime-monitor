@@ -9,6 +9,7 @@ import ssl
 import time
 from concurrent.futures import ThreadPoolExecutor
 from datetime import date, datetime, timedelta, timezone
+from email.utils import parsedate_to_datetime
 from html import escape
 from http.client import HTTPException
 from pathlib import Path
@@ -22,6 +23,8 @@ from redis import Redis
 from redis.backoff import NoBackoff
 from redis.exceptions import LockError, LockNotOwnedError, RedisError
 from redis.retry import Retry
+
+import recurring_check
 
 ORIGIN = "https://map.dalazareva.ru"
 CHECK_TARGETS = {
@@ -45,6 +48,8 @@ MAX_CHANGES_PER_INCIDENT = 16
 STALE_AFTER = 2 * SCHEDULE_INTERVAL + MIN_CHECK_INTERVAL
 PROBE_TIMEOUT = 20
 TELEGRAM_TIMEOUT = 5
+RECURRING_STATUS_TIMEOUT = 5
+RECURRING_STATUS_PATH = '/api/operations/robokassa-cycle'
 LOG = logging.getLogger("gunicorn.error")
 MOSCOW = timezone(timedelta(hours=3))
 DASHBOARD = Template(Path(__file__).with_name("dashboard.html").read_text(encoding="utf-8"))
@@ -111,6 +116,23 @@ def check_targets():
         return dict(zip(CHECK_TARGETS, executor.map(probe, CHECK_TARGETS)))
 
 
+def read_recurring_status(token):
+    req = Request(ORIGIN + RECURRING_STATUS_PATH, headers={
+        'Authorization': 'Bearer ' + token, 'User-Agent': 'D-Map-Uptime/1.0', 'Cache-Control': 'no-cache',
+    })
+    try:
+        with build_opener(NoRedirect()).open(req, timeout=RECURRING_STATUS_TIMEOUT) as response:
+            if response.status == 200 and response.headers.get_content_type() == 'application/json':
+                data = response.read(1025)
+                if len(data) <= 1024:
+                    return json.loads(data)
+    except HTTPError as error:
+        error.close()
+    except (OSError, HTTPException, ValueError):
+        pass
+    return None
+
+
 def measurement_text(sample):
     parts = []
     code = sample["http_status"]
@@ -129,6 +151,29 @@ class TelegramError(RuntimeError):
     """Telegram rejected a request or could not be reached."""
 
 
+class TelegramRateLimited(TelegramError):
+    def __init__(self, retry_after):
+        super().__init__('Telegram HTTP 429')
+        self.retry_after = retry_after
+
+
+def rate_limit_delay(data, retry_header=''):
+    parameters = data.get('parameters') if isinstance(data, dict) else None
+    seconds = parameters.get('retry_after') if isinstance(parameters, dict) else None
+    header_seconds = 0
+    if re.fullmatch(r'[0-9]{1,10}', retry_header):
+        header_seconds = int(retry_header)
+    elif retry_header:
+        try:
+            until = parsedate_to_datetime(retry_header)
+            until = until if until.tzinfo else until.replace(tzinfo=timezone.utc)
+            header_seconds = max(0, int(until.timestamp() - time.time()))
+        except (ValueError, OverflowError, OSError):
+            pass
+    body_seconds = seconds if type(seconds) is int and seconds > 0 else 0
+    return max(header_seconds, body_seconds) or SCHEDULE_INTERVAL
+
+
 def telegram(token, method, payload):
     req = Request(
         f"https://api.telegram.org/bot{token}/{method}",
@@ -139,10 +184,20 @@ def telegram(token, method, payload):
         with build_opener(NoRedirect()).open(req, timeout=TELEGRAM_TIMEOUT) as response:
             result = json.load(response)
     except HTTPError as error:
-        error.close()
+        try:
+            if error.code == 429:
+                try:
+                    result = json.loads(error.read(4096))
+                except (OSError, ValueError, HTTPException):
+                    result = None
+                raise TelegramRateLimited(rate_limit_delay(result, (error.headers or {}).get('Retry-After', ''))) from None
+        finally:
+            error.close()
         raise TelegramError(f"Telegram HTTP {error.code}") from None
     except (OSError, ValueError, HTTPException):
         raise TelegramError("Telegram недоступен или вернул некорректный ответ") from None
+    if isinstance(result, dict) and result.get('ok') is False and result.get('error_code') == 429:
+        raise TelegramRateLimited(rate_limit_delay(result))
     if not isinstance(result, dict) or result.get("ok") is not True or "result" not in result:
         raise TelegramError("Telegram отклонил запрос")
     return result["result"]
@@ -500,6 +555,13 @@ def create_app(*, schedule=False):
         raise ValueError("Invalid TELEGRAM_BOT_TOKEN format")
     if len(chat_ids) > 2 or any(not re.fullmatch(r"[1-9][0-9]*", chat_id) for chat_id in chat_ids):
         raise ValueError("TELEGRAM_CHAT_IDS must list one or two private Telegram chat IDs")
+    recurring_token = os.environ.get('ROBOKASSA_STATUS_TOKEN', '')
+    recurring_owner = os.environ.get('ROBOKASSA_STATUS_OWNER_CHAT_ID', '')
+    maintenance = os.environ.get('ROBOKASSA_STATUS_MAINTENANCE_UNTIL', '0')
+    if (recurring_token and not re.fullmatch(r'[A-Za-z0-9_-]{43,128}', recurring_token)
+            or recurring_owner and (not recurring_token or not re.fullmatch(r'[1-9][0-9]{0,15}', recurring_owner))
+            or not re.fullmatch(r'[0-9]{1,10}', maintenance)):
+        raise ValueError('Invalid Robokassa status configuration')
 
     redis = Redis.from_url(
         os.environ["REDIS_URL"], socket_timeout=2, socket_connect_timeout=2,
@@ -509,8 +571,37 @@ def create_app(*, schedule=False):
     def notify(chat_id, message):
         telegram(bot_token, "sendMessage", {"chat_id": int(chat_id), "text": message})
 
+    def notify_recurring_owner(message):
+        try:
+            notify(recurring_owner, message)
+        except TelegramRateLimited as error:
+            LOG.warning('Robokassa cycle alert rate limited by Telegram')
+            return int(time.time()) + error.retry_after + 1
+        except TelegramError:
+            LOG.warning('Robokassa cycle alert delivery could not be confirmed')
+            return False
+        return True
+
+    def check_recurring():
+        try:
+            result = recurring_check.run_check(redis, lambda: read_recurring_status(recurring_token),
+                notify_recurring_owner if recurring_owner else None, now=int(time.time()),
+                maintenance_until=int(maintenance), timezone=MOSCOW)
+        except (RedisError, ValueError) as error:
+            LOG.warning('Robokassa cycle check unavailable (%s)', type(error).__name__)
+            return {'status': 'no_data', 'label': 'Нет данных'}
+        LOG.info('Robokassa cycle check: %s, latest duration_ms=%s', result['status'], result.get('duration_ms'))
+        return result
+
     def check():
-        return run_check(redis, notify, chat_ids)
+        try:
+            result = run_check(redis, notify, chat_ids)
+        finally:
+            if recurring_token:
+                recurring = check_recurring()
+        if recurring_token:
+            result['robokassa_cycle'] = recurring
+        return result
 
     def app(environ, start_response):
         def respond(status, payload, content_type="application/json"):
