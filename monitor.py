@@ -33,14 +33,18 @@ CHECK_TARGETS = {
 LEGACY_TARGETS = ("/map/", "/map/cabinet/", "/map/health")
 STATE_KEY = "dmap:uptime:v1:state"
 LOCK_KEY = "dmap:uptime:v1:lock"
-FAILURES_BEFORE_ALERT = 2
 MIN_CHECK_INTERVAL = 60
 SCHEDULE_INTERVAL = 120
+ALERT_AFTER_SECONDS = 10 * 60
+FAILURES_BEFORE_ALERT = 1 + ALERT_AFTER_SECONDS // SCHEDULE_INTERVAL
+HEALTHY_CHECKS_BEFORE_RECOVERY = 2
+MAX_STREAK_GAP = SCHEDULE_INTERVAL + MIN_CHECK_INTERVAL
 REPORT_DAYS = 30
 MAX_INCIDENTS = 100
 MAX_CHANGES_PER_INCIDENT = 16
 STALE_AFTER = 2 * SCHEDULE_INTERVAL + MIN_CHECK_INTERVAL
-HTTP_TIMEOUT = 5
+PROBE_TIMEOUT = 20
+TELEGRAM_TIMEOUT = 5
 LOG = logging.getLogger("gunicorn.error")
 MOSCOW = timezone(timedelta(hours=3))
 DASHBOARD = Template(Path(__file__).with_name("dashboard.html").read_text(encoding="utf-8"))
@@ -77,7 +81,7 @@ def probe(path):
     started = time.monotonic()
     http_status = None
     try:
-        with build_opener(NoRedirect()).open(req, timeout=HTTP_TIMEOUT) as response:
+        with build_opener(NoRedirect()).open(req, timeout=PROBE_TIMEOUT) as response:
             http_status = response.status
             failure = response_error(path, response)
     except HTTPError as error:
@@ -96,7 +100,10 @@ def probe(path):
             failure = "ошибка соединения"
     except (UnicodeError, ValueError):
         failure = "некорректный ответ API"
-    return {"http_status": http_status, "elapsed_ms": round((time.monotonic() - started) * 1000), "error": failure}
+    elapsed_ms = round((time.monotonic() - started) * 1000)
+    if failure is None and elapsed_ms > PROBE_TIMEOUT * 1000:
+        failure = "медленный ответ"
+    return {"http_status": http_status, "elapsed_ms": elapsed_ms, "error": failure}
 
 
 def check_targets():
@@ -129,7 +136,7 @@ def telegram(token, method, payload):
         headers={"Content-Type": "application/json"},
     )
     try:
-        with build_opener(NoRedirect()).open(req, timeout=HTTP_TIMEOUT) as response:
+        with build_opener(NoRedirect()).open(req, timeout=TELEGRAM_TIMEOUT) as response:
             result = json.load(response)
     except HTTPError as error:
         error.close()
@@ -204,6 +211,36 @@ def record_check(state, now, errors):
     state.update(report_days=days, incidents=incidents[-MAX_INCIDENTS:])
 
 
+def update_alert_streaks(state, now, errors):
+    previous_at = state.get("streaks_at")
+    # Only observations made under this policy, without a gap, can confirm an alert.
+    adjacent = (
+        previous_at is not None
+        and previous_at == state.get("checked_at")
+        and 0 < now - previous_at <= MAX_STREAK_GAP
+    )
+    previous = state.get("failure_streaks", {}) if adjacent else {}
+    streaks = {}
+    for path in errors:
+        prior = previous.get(path, {})
+        streaks[path] = {"since": prior.get("since", now), "checks": prior.get("checks", 0) + 1}
+    healthy_checks = state.get("healthy_checks", 0) if adjacent else 0
+    state.update(
+        streaks_at=now,
+        failure_streaks=streaks,
+        healthy_checks=0 if errors else min(healthy_checks + 1, HEALTHY_CHECKS_BEFORE_RECOVERY),
+    )
+
+
+def sustained_failures(state, now):
+    if state.get("streaks_at") != now:
+        return []
+    return [
+        path for path, streak in state["failure_streaks"].items()
+        if streak["checks"] >= FAILURES_BEFORE_ALERT and now - streak["since"] >= ALERT_AFTER_SECONDS
+    ]
+
+
 def run_check(redis, notify, chat_ids, get_samples=check_targets):
     with redis.lock(LOCK_KEY, timeout=90, blocking=False):
         state = json.loads(redis.get(STATE_KEY) or "{}")
@@ -216,6 +253,17 @@ def run_check(redis, notify, chat_ids, get_samples=check_targets):
         failures = min(state.get("failures", 0) + 1, FAILURES_BEFORE_ALERT) if errors else 0
         previously_alerted = state.get("alerted_chats", chat_ids[:1] if state.get("alerted") else ())
         alerted = set(previously_alerted).intersection(chat_ids)
+
+        update_alert_streaks(state, now, errors)
+        sustained = sustained_failures(state, now)
+        if alerted and "alert_started_at" not in state:
+            # Preserve the recovery owed to recipients notified before this deployment.
+            history = state.get("incidents", [])
+            state["alert_started_at"] = history[-1]["started_at"] if history else state.get("checked_at", now)
+        elif not alerted and sustained:
+            state["alert_started_at"] = min(state["failure_streaks"][path]["since"] for path in sustained)
+        elif not alerted:
+            state.pop("alert_started_at", None)
 
         record_check(state, now, errors)
         state.update(checked_at=now, failures=failures, errors=errors, samples=samples, samples_at=now)
@@ -230,6 +278,8 @@ def run_check(redis, notify, chat_ids, get_samples=check_targets):
 
         def mark_recovered(chat_id):
             alerted.remove(chat_id)
+            if not alerted:
+                state.pop("alert_started_at", None)
             save_state()
 
         save_state()
@@ -237,25 +287,22 @@ def run_check(redis, notify, chat_ids, get_samples=check_targets):
         LOG.info("Scheduled D-Map check: %s | %s", status, " | ".join(
             f"{path} {measurement_text(sample)}" for path, sample in samples.items()
         ))
-        if failures == FAILURES_BEFORE_ALERT:
-            details = "\n".join(f"• {CHECK_TARGETS[path]} — {measurement_text(samples[path])}" for path in errors)
+        if sustained:
+            details = "\n".join(f"• {CHECK_TARGETS[path]} — {measurement_text(samples[path])}" for path in sustained)
             pending = [chat_id for chat_id in chat_ids if chat_id not in alerted]
             send_alert(
-                pending, notify, f"🔴 D-Map · две проверки подряд со сбоем\n"
+                pending, notify, f"🔴 D-Map · сбой длится не менее {ALERT_AFTER_SECONDS // 60} минут\n"
                 f"{format_timestamp(now)} · из Render\n{details}\n"
+                f"Первая ошибка · {format_timestamp(state['alert_started_at'])}\n"
                 f"Успешно в этой проверке · {len(samples) - len(errors)} из {len(samples)}",
                 mark_alerted,
             )
-        elif not errors:
+        elif state["healthy_checks"] >= HEALTHY_CHECKS_BEFORE_RECOVERY:
             pending = [chat_id for chat_id in chat_ids if chat_id in alerted]
             if pending:
-                message = "🟢 D-Map · все сервисы снова отвечают из Render"
-                last = state["incidents"][-1] if state["incidents"] else None
-                if last and last["recovered_at"] is not None:
-                    message += (f'\nПервая ошибка · {format_timestamp(last["started_at"])}'
-                                f'\nВосстановлено · {format_timestamp(last["recovered_at"])}')
-                else:
-                    message += f"\n{format_timestamp(now)}"
+                message = ("🟢 D-Map · все сервисы снова отвечают из Render"
+                           f'\nПервая ошибка · {format_timestamp(state["alert_started_at"])}'
+                           f"\nВосстановление подтверждено · {format_timestamp(now)}")
                 send_alert(pending, notify, message, mark_recovered)
 
         return {"status": status, "errors": errors}
@@ -298,13 +345,16 @@ def render_dashboard(state):
         status, summary = "unknown", "Результат проверки устарел"
         note = "Более пяти минут нет новых измерений."
     elif errors:
-        if state.get("failures", 1) >= FAILURES_BEFORE_ALERT:
-            status, summary = "degraded", "Сбой повторился"
-            note = (f"Успешно в последнем опросе · {len(samples) - len(errors)} из {len(samples)}"
-                    if samples else "Два опроса подряд выявили ошибки.")
+        if sustained_failures(state, checked_at):
+            status, summary = "degraded", "Длительный сбой"
         else:
-            status, summary = "warning", "Одна проверка со сбоем"
-            note = "Бот отправит уведомление, если следующая проверка тоже выявит сбой."
+            status = "warning"
+            summary = "Одна проверка со сбоем" if state.get("failures", 1) == 1 else "Есть ошибки при проверке"
+        if samples:
+            note = f"Успешно в последнем опросе · {len(samples) - len(errors)} из {len(samples)}"
+    elif state.get("alerted_chats") and state.get("healthy_checks") == 1:
+        status, summary = "warning", "Проверяем восстановление"
+        note = "Все адреса ответили. Ждём следующую проверку для подтверждения."
     else:
         status, summary = "healthy", "Проверка прошла"
 
@@ -336,7 +386,8 @@ def render_dashboard(state):
       {f'<p class="summary-note">{note}</p>' if note else ''}
     </section>
     <ul class="panel" aria-label="Сервисы D-Map">{''.join(targets)}</ul>
-    <p class="scope muted">Проверяем страницы входа и ответ API. Тайм-аут сети · {HTTP_TIMEOUT} с.</p>
+    <p class="scope muted">Проверяем страницы входа и ответ API. Тайм-аут сети · {PROBE_TIMEOUT} с.
+      Бот уведомляет, когда сбой одного адреса длится минимум {ALERT_AFTER_SECONDS // 60} минут подряд.</p>
     </div>
     """)
 

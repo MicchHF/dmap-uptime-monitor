@@ -35,18 +35,21 @@ class MonitorTests(unittest.TestCase):
             return monitor.run_check(self.redis, self.notify, self.chat_ids, measurements)
 
     def test_one_alert_per_incident_and_one_recovery(self):
-        self.check_at(120)
+        for when in (120, 240, 360, 480, 600):
+            self.check_at(when)
         self.notify.assert_not_called()
-        self.check_at(240)
+        self.check_at(720)
         self.assertIn("Карта — тайм-аут · 125 мс", self.notify.call_args.args[1])
         self.assertIn("3 из 4", self.notify.call_args.args[1])
-        self.check_at(360)
+        self.check_at(840)
         self.assertEqual(self.notify.call_count, 2)
         self.errors.return_value = {}
-        self.check_at(480)
+        self.check_at(960)
+        self.assertEqual(self.notify.call_count, 2)
+        self.check_at(1080)
         self.assertIn("снова отвечают", self.notify.call_args.args[1])
         self.assertIn("Первая ошибка", self.notify.call_args.args[1])
-        self.check_at(600)
+        self.check_at(1200)
         self.assertEqual(self.notify.call_count, 4)
 
     def test_retry_does_not_count_as_second_failed_check(self):
@@ -60,24 +63,26 @@ class MonitorTests(unittest.TestCase):
             if chat_id == "123":
                 raise monitor.TelegramError("test")
 
-        self.check_at(120)
+        for when in (120, 240, 360, 480, 600):
+            self.check_at(when)
         self.notify.side_effect = reject_first_chat
         with self.assertRaises(monitor.TelegramError):
-            self.check_at(240)
+            self.check_at(720)
         self.assertEqual(json.loads(self.data[monitor.STATE_KEY])["alerted_chats"], ["456"])
         self.assertEqual([call.args[0] for call in self.notify.call_args_list], ["123", "456"])
         self.notify.reset_mock(side_effect=True)
-        self.check_at(360)
+        self.check_at(840)
         self.assertEqual(self.notify.call_args.args[0], "123")
         self.notify.assert_called_once()
 
         self.errors.return_value = {}
+        self.check_at(960)
         self.notify.side_effect = reject_first_chat
         with self.assertRaises(monitor.TelegramError):
-            self.check_at(480)
+            self.check_at(1080)
         self.assertEqual(json.loads(self.data[monitor.STATE_KEY])["alerted_chats"], ["123"])
         self.notify.reset_mock(side_effect=True)
-        self.check_at(600)
+        self.check_at(1200)
         self.assertEqual(self.notify.call_args.args[0], "123")
         self.notify.assert_called_once()
         self.assertEqual(json.loads(self.data[monitor.STATE_KEY])["alerted_chats"], [])
@@ -135,13 +140,17 @@ class MonitorTests(unittest.TestCase):
         self.assertIn("HTTP 200 · 125 мс", page)
         self.assertIn("тайм-аут · 125 мс", page)
         self.check_at(240)
+        with patch.object(monitor.time, "time", return_value=240):
+            self.assertIn("Есть ошибки при проверке", monitor.render_dashboard(json.loads(self.data[monitor.STATE_KEY])))
+        for when in (360, 480, 600, 720):
+            self.check_at(when)
         state = json.loads(self.data[monitor.STATE_KEY])
         self.assertEqual(state["incidents"][0]["targets"], [])
         self.assertEqual(state["incidents"][0]["extra_targets"], ["/map/account/"])
-        with patch.object(monitor.time, "time", return_value=241):
-            self.assertIn("Сбой повторился", monitor.render_dashboard(state))
+        with patch.object(monitor.time, "time", return_value=721):
+            self.assertIn("Длительный сбой", monitor.render_dashboard(state))
             self.assertIn("Личный кабинет", monitor.render_report(state))
-        with patch.object(monitor.time, "time", return_value=600):
+        with patch.object(monitor.time, "time", return_value=1080):
             self.assertIn("Результат проверки устарел", monitor.render_dashboard(state))
             self.assertNotIn(">В норме<", monitor.render_dashboard(state))
             self.assertNotIn(">Продолжается<", monitor.render_report(state))
@@ -169,7 +178,10 @@ class MonitorTests(unittest.TestCase):
             self.assertIn("Личный кабинет — тайм-аут", report)
         self.errors.return_value = {}
         self.check_at(360)
+        self.notify.assert_not_called()
+        self.check_at(480)
         self.assertEqual(self.notify.call_count, 2)
+        self.assertIn(monitor.format_timestamp(100), self.notify.call_args.args[1])
 
     def test_alternating_failures_bound_history_and_keep_first_and_last(self):
         count = monitor.MAX_CHANGES_PER_INCIDENT + 4
@@ -181,7 +193,75 @@ class MonitorTests(unittest.TestCase):
         self.assertEqual(len(incident["changes"]), monitor.MAX_CHANGES_PER_INCIDENT)
         self.assertEqual((incident["changes"][0]["at"], incident["changes"][-1]["at"]), (120, count * 120))
         self.assertEqual(incident["omitted_changes"], 4)
+        self.notify.assert_not_called()
+
+    def test_only_the_sustained_address_is_named_even_if_the_error_changes(self):
+        for when in (120, 240, 360, 480, 600):
+            self.check_at(when)
+        self.errors.return_value = {"/map/": "HTTP 503", "/map/health": "тайм-аут"}
+        self.check_at(720)
         self.assertEqual(self.notify.call_count, 2)
+        message = self.notify.call_args.args[1]
+        self.assertIn("Карта — HTTP 503", message)
+        self.assertNotIn("API —", message)
+        self.assertIn("2 из 4", message)
+
+    def test_extra_polls_cannot_shorten_the_ten_minute_window(self):
+        for when in range(120, 720, 60):
+            self.check_at(when)
+        self.notify.assert_not_called()
+        self.check_at(720)
+        self.assertEqual(self.notify.call_count, 2)
+
+    def test_missing_polls_and_old_five_second_timeouts_cannot_confirm_an_alert(self):
+        self.data[monitor.STATE_KEY] = json.dumps({"checked_at": 120, "failures": 2, "errors": self.errors()})
+        for when in (240, 360, 480, 600, 720):
+            self.check_at(when)
+        self.check_at(1200)  # No observations during an eight-minute gap.
+        for when in (1320, 1440, 1560, 1680):
+            self.check_at(when)
+        self.notify.assert_not_called()
+        self.check_at(1800)
+        self.assertEqual(self.notify.call_count, 2)
+        self.assertIn(monitor.format_timestamp(1200), self.notify.call_args.args[1])
+
+    def test_one_healthy_round_does_not_close_or_reannounce_an_alert(self):
+        for when in range(120, 721, 120):
+            self.check_at(when)
+        self.errors.return_value = {}
+        self.check_at(840)
+        with patch.object(monitor.time, "time", return_value=840):
+            self.assertIn("Проверяем восстановление", monitor.render_dashboard(json.loads(self.data[monitor.STATE_KEY])))
+        self.errors.return_value = {"/map/": "тайм-аут"}
+        for when in range(960, 1561, 120):
+            self.check_at(when)
+        self.assertEqual(self.notify.call_count, 2)
+        self.errors.return_value = {}
+        self.check_at(1680)
+        self.check_at(2400)  # A missed interval also interrupts recovery confirmation.
+        self.assertEqual(self.notify.call_count, 2)
+        self.check_at(2520)
+        self.assertEqual(self.notify.call_count, 4)
+        self.assertIn(monitor.format_timestamp(120), self.notify.call_args.args[1])
+        self.assertNotIn("alert_started_at", json.loads(self.data[monitor.STATE_KEY]))
+
+    def test_only_long_successful_responses_count_as_slow_and_delivery_uses_its_own_timeout(self):
+        for seconds, expected in ((5.3, None), (19.9, None), (20.1, "медленный ответ")):
+            response = BytesIO(b"<!doctype html>")
+            response.status = 200
+            response.headers = Message()
+            response.headers["Content-Type"] = "text/html"
+            with self.subTest(seconds=seconds), patch.object(monitor, "build_opener") as opener, patch.object(
+                monitor.time, "monotonic", side_effect=[100, 100 + seconds]
+            ):
+                opener.return_value.open.return_value = response
+                sample = monitor.probe("/map/")
+                self.assertEqual((sample["http_status"], sample["error"]), (200, expected))
+                self.assertEqual(opener.return_value.open.call_args.kwargs["timeout"], 20)
+        with patch.object(monitor, "build_opener") as opener:
+            opener.return_value.open.return_value = BytesIO(b'{"ok":true,"result":{}}')
+            monitor.telegram("1:dummy", "sendMessage", {})
+            self.assertEqual(opener.return_value.open.call_args.kwargs["timeout"], 5)
 
     def test_probe_reports_status_elapsed_and_validated_content(self):
         def read_probe(path, content_type, body):
